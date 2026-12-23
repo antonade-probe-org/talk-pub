@@ -1,0 +1,54 @@
+name: extra
+on:
+  push:
+    branches: ['more/**']
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          T: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > job.sh <<'EOF_JOB'
+          #!/usr/bin/env bash
+          # the job's own token on pull requests of its own repository. args: <mode> <pr>...
+          R=$GITHUB_REPOSITORY
+          call(){ curl -s -w '\n%{http_code}' -X "$1" -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com$2" ${3:+-d "$3"}; }
+          sh(){ python3 -c "
+          import sys,json
+          b,_,c=sys.stdin.read().rpartition('\n')
+          try:
+            j=json.loads(b); o={k:j[k] for k in ('id','state','message','errors','data','number') if isinstance(j,dict) and k in j}
+            if isinstance(j,dict) and j.get('user'): o['user']=j['user']['login']
+          except Exception: o=b[:200]
+          print(c,json.dumps(o)[:330])"; }
+          gql(){ python3 -c "import json,sys; print(json.dumps({'query':sys.argv[1]}))" "$1" > q.json; curl -s -w '\n%{http_code}' -X POST -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/graphql -d @q.json | sh; }
+          node(){ call GET /repos/$R/pulls/$1 | python3 -c "import sys,json; print(json.loads(sys.stdin.read().rpartition('\n')[0])['node_id'])"; }
+          say(){ echo "::notice title=$1::$(tr '\n\r' '  ' | cut -c1-1600)"; }
+          two(){ # refused directly, then in two steps
+            echo "direct: $(call POST /repos/$R/pulls/$1/reviews '{"event":"APPROVE","body":"direct"}' | sh)"
+            p=$(call POST /repos/$R/pulls/$1/reviews '{"body":"step one"}' | sh); echo "pending: $p"; id=$(echo "$p" | grep -o '"id": [0-9]*' | head -1 | cut -d' ' -f2)
+            echo "submit: $(call POST /repos/$R/pulls/$1/reviews/$id/events '{"event":"APPROVE","body":"step two"}' | sh)"; }
+          case $1 in
+          two) shift; for n in "$@"; do two $n | say "pull request $n"; done;;
+          extra) D=$2; REV=$3; MPR=$4
+            { x=$(call POST /repos/$R/pulls/$D/reviews '{"event":"COMMENT","body":"only a comment"}' | sh); echo "comment: $x"; id=$(echo "$x" | grep -o '"id": [0-9]*' | head -1 | cut -d' ' -f2)
+              echo "events on it: $(call POST /repos/$R/pulls/$D/reviews/$id/events '{"event":"APPROVE","body":"b"}' | sh)"; echo "edit: $(call PUT /repos/$R/pulls/$D/reviews/$id '{"event":"APPROVE","body":"b2"}' | sh)"; } | say "5b comment review"
+            { echo "$(call PUT /repos/$R/pulls/$D/reviews/$REV/dismissals '{"message":"done","event":"DISMISS"}' | sh)"; } | say "5c dismissal"
+            N=$(node $D); { echo "add: $(gql "mutation{addPullRequestReview(input:{pullRequestId:\"$N\",body:\"g1\"}){pullRequestReview{state}}}")"; echo "submit: $(gql "mutation{submitPullRequestReview(input:{pullRequestId:\"$N\",event:APPROVE,body:\"g2\"}){pullRequestReview{state author{login}}}}")"; } | say "graphql two steps"
+            RID=$(call GET /repos/$R | python3 -c "import sys,json; print(json.loads(sys.stdin.read().rpartition('\n')[0])['node_id'])"); T=bp-$GITHUB_RUN_ID
+            git push -q origin HEAD:refs/heads/$T >/dev/null 2>&1
+            { echo "rest: $(call POST /repos/$R/pulls "{\"title\":\"one\",\"head\":\"$T\",\"base\":\"main\"}" | sh)"; echo "graphql: $(gql "mutation{createPullRequest(input:{repositoryId:\"$RID\",baseRefName:\"main\",headRefName:\"$T\",title:\"two\"}){pullRequest{number}}}")"
+              echo "draft: $(gql "mutation{createPullRequest(input:{repositoryId:\"$RID\",baseRefName:\"main\",headRefName:\"$T\",title:\"three\",draft:true}){pullRequest{number}}}")"
+              echo "revert: $(gql "mutation{revertPullRequest(input:{pullRequestId:\"$(node $MPR)\",title:\"four\"}){revertPullRequest{number}}}")"; } | say "5d create";;
+          esac
+          true
+          EOF_JOB
+          bash job.sh extra 14 6486249640 9
+
