@@ -1,0 +1,14 @@
+name: ctl
+on:
+  push:
+    branches: ['ctl/**']
+permissions:
+  contents: read
+jobs:
+  ask:
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - env:
+          RELEASE_KEY: ${{ secrets.RELEASE_KEY }}
+        run: echo "::notice title=ctl::key present=$([ -n "$RELEASE_KEY" ] && echo yes || echo no)"
